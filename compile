@@ -1,1 +1,1 @@
-gcc main.c -o ultrasim -g3 -Wall -Werror
+gcc main.c -o ultrasim -O3

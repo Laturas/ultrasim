@@ -30,9 +30,14 @@ typedef u64 packed_machine;
 // (2 * next instruction) + read_bit;
 // 
 
-#define BYTES (33554432 * sizeof(u64))
+#define BYTES (133554432 * sizeof(u64))
 
 #define BITFIELD_GET(bits, n) (bits[n >> 6] >> (n & 63)) & 1
+
+enum Direction {
+    RIGHT = 0,
+    LEFT = 1,
+};
 
 // write 1: |= 1 << n 
 // write 0: &= ~(1 << n)
@@ -40,131 +45,79 @@ typedef u64 packed_machine;
 // Step 1: &= ~(1 << n) (unconditionally set it to 0)
 // Step 2: |= bit << n  (unconditionally write the bit)
 
-// Alternatively: x ^= (-bit_value ^ x) & (1 << n)
-#define BITFIELD_SET(bits, n, set_to) bits[n >> 6] ^= (set_to ^ bits[n >> 6]) & ((typeof(*bits))1 << (n & 63))
-#define GET_WRITE_INSTRUCTION(machine, state, read_bit) ((machine & (1 << ((state << 1)<< read_bit))) >> ((state << 1)+ read_bit))
-#define GET_DIRECTION(machine, state, read_bit) (-((machine & (1 << (((state << 1)+ read_bit) + 1))) >> (((state << 1)+ read_bit) + 1)))
-#define GET_NEXT_STATE(machine, state, read_bit) ((machine & (0x7 << (((state << 1)+ read_bit) + 2))) >> (((state << 1)+ read_bit) + 2))
+#define WRITE_SHIFT 0
+#define NEXT_DIR_SHIFT 1
+#define NEXT_STATE_SHIFT 2
+
+#define INSTRUCTION(state, read_bit) (5 * ((2 * state) + read_bit))
+
+#define BITFIELD_SET(bits, n, set_to) (bits[n >> 6] ^= ((set_to) ^ bits[n >> 6]) & (1ULL << (n & 63)))
+#define GET_WRITE_INSTRUCTION(machine, state, read_bit) ((machine >> (INSTRUCTION(state, read_bit) + WRITE_SHIFT)) & 1)
+#define GET_DIRECTION(machine, state, read_bit) ((i64)1 - (i64)(((machine >> (INSTRUCTION(state, read_bit) + NEXT_DIR_SHIFT)) & 1) * 2))
+#define GET_NEXT_STATE(machine, state, read_bit) ((machine >> (INSTRUCTION(state, read_bit) + NEXT_STATE_SHIFT)) & 0x7ULL)
+                                                
 #define HALT_STATE 0x7
 /**
 * Returns 0 if the machine did not halt. Otherwise, returns the number of steps it halted in.
 */
-i64 ultrasim_exec(const packed_machine machine, const i64 max_steps) {
+u64 ultrasim_exec(const packed_machine machine, const u64 max_steps) {
     i64 position = BYTES / 2;
-    u64* tape = calloc(33554432, sizeof(u64));
+    u64* tape = calloc(BYTES, sizeof(u64));
     u64 current_state = 0;
 
-    for (i64 i = 0; i < max_steps; ++i) {
+    for (u64 i = 0; i < max_steps; ++i) {
         u64 read = BITFIELD_GET(tape, position);
-        BITFIELD_SET(tape, position, GET_WRITE_INSTRUCTION(machine, current_state, read)); // 111 (next state) 1 (direction) 1 (write)
-        position += GET_DIRECTION(machine, current_state, read);
-        current_state = GET_NEXT_STATE(machine, current_state, read);
+        tape[position >> 6] &= ~(1ULL << (position & 63));
+        tape[position >> 6] |= (u64)(GET_WRITE_INSTRUCTION(machine, current_state, read)) << (position & 63);
+        position += (i64)GET_DIRECTION(machine, current_state, read);
         if (current_state == HALT_STATE) return i;
+        current_state = GET_NEXT_STATE(machine, current_state, read);
     }
     return 0;
 }
-
-// packed_machine parse_machine(const char* const input_machine) {
-//     packed_machine output_machine = 0;
-//     for (int i = 0; i < 12; i++) {
-//         // 0123456
-//         state = input_machine[i * 7]
-//     }
-//     return output_machine;
-// }
-
-#define LETTER_TO_INDEX(a) (((a) & 31) - 1)
-#define NUMBER_TO_INT(a) ((a) & 15)
-#define IS_VALID_TM_CODE_CHAR(a) (('0' <= (a) && (a) <= '9') /*|| ('a' <= (a) && (a) <= 'z')*/ || ('A' <= (a) && (a) <= 'Z') || ((a) == '_' || (a) == '-'))
-#define IS_WHITESPACE(a) ((a == ' ') || (a == '\n') || (a == '\t'))
-#define END_CHAR_OF_STR(_string) (_string.str[_string.length])
-#define IS_NUMERIC(a) ('0' <= (a) && (a) <= '9')
-#define NUMERIC_TO_INT(a) ((a) - '0')
-#define INT_TO_NUMERIC(a) ((a) + '0')
-#define IS_DIRECTION(a) ((a) == 'R' || (a) == 'L')
-#define CHAR_TO_DIR(a) ((a) == 'R' ? 0 : 1)
-#define IS_CAPITAL_ASCII_CHAR(a) ('A' <= (a) && (a) <= 'Z')
-#define STATE_TO_CHAR(a) ((a) + 'A')
-#define STATE_TO_INT(a) ((a) + '0')
 
 /// Parses a TM code from input_string and writes it into the provided machine field.
 /// Assumes a valid code. Assumes valid memory address to write to.
 /// TM codes are given in the following format: (1 or 0 indicating what to write)(L or R denoting the direction to move)(A-F indicating the next state to move to)
 packed_machine parse_machine(const String input_string) {
     packed_machine to_output = 0;
-    enum Expectation {
-        WRITE,
-        MOVE,
-        NEXT_STATE, 
-        END_ROW, // Denotes a break with '_'
-        // Sounds not implemented yet.
-    };
 
-    enum Expectation current_expectation = WRITE;
-    usize current_state = 0;
-    usize current_symbol = 0;
+    for (u64 i = 0; i < 6; i++) {
+        u64 write_1 = (input_string.str[(7*i) + 0] - '0') & 1;
+        u64 write_2 = (input_string.str[(7*i) + 3] - '0') & 1;
 
-    for (int i = 0; i < input_string.length; i++) {
-        if (current_state >= 6) return 0;
+        u64 dir_1 = (input_string.str[(7*i) + 1] == 'R') ? RIGHT : LEFT;
+        u64 dir_2 = (input_string.str[(7*i) + 4] == 'R') ? RIGHT : LEFT;
 
-        char char_to_process = input_string.str[i];
-        switch (current_expectation) {
-            case WRITE: {
-                if (IS_NUMERIC(char_to_process)) {
-                    // OUT_machine[current_state][current_symbol].write = NUMERIC_TO_INT(char_to_process);
-                    to_output |= NUMERIC_TO_INT(char_to_process) << ((current_state << 1) + current_symbol);
+        u64 next_state_1 = (input_string.str[(7*i) + 2] <= 'F' && input_string.str[(7*i) + 2] >= 'A')
+            ? input_string.str[(7*i) + 2] - 'A'
+            : HALT_STATE;
+        u64 next_state_2 = (input_string.str[(7*i) + 5] <= 'F' && input_string.str[(7*i) + 5] >= 'A')
+            ? input_string.str[(7*i) + 5] - 'A'
+            : HALT_STATE;
+        to_output |= write_1 << (i*10 + 0);
+        to_output |= dir_1 << (i*10 + 1);
+        to_output |= next_state_1 << (i*10 + 2);
 
-                    current_expectation = MOVE;
-                } else {
-                    if (char_to_process != '-') return 0;
-                    to_output |= 1 << (current_state + current_symbol);
-                    current_expectation = MOVE;
-                }
-            } break;
-            case MOVE: {
-                if (IS_DIRECTION(char_to_process)) {
-                    to_output |= CHAR_TO_DIR(char_to_process) << ((current_state << 1) + current_symbol + 1);
-                    current_expectation = NEXT_STATE;
-                } else {
-                    if (char_to_process != '-') return 0;
-                    to_output |= 0 << ((current_state << 1) + current_symbol + 1);
-                    current_expectation = NEXT_STATE;
-                }
-            } break;
-            case NEXT_STATE: {
-                // Invalid next states are interpreted as "HALT". This means you could denote it with 'H', '-', or 'Z'
-                if (IS_CAPITAL_ASCII_CHAR(char_to_process) && (char_to_process) <= ('A' + 6) && (char_to_process) >= 'A') {
-                    u64 next_state = char_to_process - 'A';
-                    to_output |= next_state << ((current_state << 1) + current_symbol + 2);
-                } else {
-                    to_output |= HALT_STATE << ((current_state << 1) + current_symbol + 2);
-                }
-                if (current_symbol + 1 < 2) {
-                    current_expectation = WRITE;
-                    current_symbol++;
-                } else {
-                    current_expectation = END_ROW;
-                }
-            } break;
-            case END_ROW: {
-                if (char_to_process == '_') {
-                    current_expectation = WRITE;
-                    current_state++;
-                    current_symbol = 0;
-                }
-            } break;
-
-            default: assert("Unreachable", false);
-        }
+        to_output |= write_2 << (i*10 + 5);
+        to_output |= dir_2 << (i*10 + 6);
+        to_output |= next_state_2 << (i*10 + 7);
     }
-    if (current_state != 6 || current_symbol != 2 - 1) {
-        return 0;
+    // fprintf(stderr, "%llx\n", to_output);
+    return to_output;
+}
+
+// Linux specific behavior. You can get rid of this as long as you remove the timing information.
+// There's something equivalent on Windows
+#include <sys/time.h>
+
+u64 ascii_to_u64(const char *s) {
+    u64 v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        s++;
     }
-    if (current_expectation == END_ROW) {
-        return to_output;
-    } else {
-        return 0;
-    }
+    return v;
 }
 
 int main(int argc, char* argv[]) {
@@ -183,5 +136,19 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
+    u64 steps = ascii_to_u64(argv[2]);
+
+    struct timeval start, end;
+        
+    gettimeofday(&start, NULL);
+    i64 result = ultrasim_exec(to_simulate, steps);
+    gettimeofday(&end, NULL);
+    if (result == 0) {
+        fprintf(stderr, "Machine did not halt in %llu steps", steps);
+        fprintf(stderr, "\nComputed in %lf seconds\n", ((end.tv_sec - start.tv_sec) * 1000000 + end.tv_usec - start.tv_usec) / 1000000.0);
+        return 0;
+    }
+    fprintf(stderr, "\nComputed in %lf seconds\n", ((end.tv_sec - start.tv_sec) * 1000000 + end.tv_usec - start.tv_usec) / 1000000.0);
+    fprintf(stderr, "Machine halted in %llu steps\n", result);
     return 0;
 }
